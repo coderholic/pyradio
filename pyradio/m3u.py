@@ -276,30 +276,31 @@ def unescape_string(value):
 
     return ''.join(result)
 
-def is_valid_group_name(group_name):
+def split_extinf(line):
     """
-    Validate group title name.
+    Split an EXTINF line at the comma between its attributes and the name.
+    A comma within a quoted value (group-title="News, Talk"), or before another
+    attribute (#EXTINF:-1,group-title="News") does not start the name.
 
     Args:
-        group_name: Group title string to validate
+        line: The EXTINF line to split
 
     Returns:
-        bool: True if valid, False if invalid
+        tuple: (duration and attributes, station name)
     """
-    if not group_name or not isinstance(group_name, str):
-        return False
-    if len(group_name) > 200:
-        return False
-    if not re.match(r'^[\w\s\-.,!?&()/:#@+]+$', group_name):
-        return False
-    return True
+    match = re.match(r'((?:"[^"]*"|[^",]|,(?=\s*[\w-]+="))*),(.*)', line)
+    if match:
+        return match.groups()
+    # A stray quote in a value, use the first comma
+    attr_section, _, name = line.partition(',')
+    return attr_section, name
 
-def parse_attributes(line):
+def parse_attributes(attr_section):
     """
     Parse attributes from EXTINF line using regex-based approach.
 
     Args:
-        line: The EXTINF line to parse
+        attr_section: The part of the EXTINF line before the station name
 
     Returns:
         dict: Dictionary containing parsed attributes
@@ -308,31 +309,8 @@ def parse_attributes(line):
 
     out = {}
 
-    # Only process EXTINF lines with attributes
-    if not line.startswith('#EXTINF:-1'):
-        return out
-
-    # Extract the attributes part (everything after EXTINF:-1 and before the comma)
-    if ', ' in line:
-        # Handle both formats: #EXTINF:-1 attr=value,Name and #EXTINF:-1,Name
-        if line.startswith('#EXTINF:-1 '):
-            parts = line.split('#EXTINF:-1', 1)
-        elif line.startswith('#EXTINF:-1,'):
-            # This line has no attributes, just the name
-            return out
-        else:
-            # Handle other EXTINF formats
-            return out
-    else:
-        return out
-
-    attr_parts = parts[1].split(',', 1)
-    attr_section = attr_parts[0].strip() if len(attr_parts) > 1 else ""
-    if not attr_section:
-        return out
-
     # Regex pattern to find all attribute=value pairs
-    attr_pattern = r'(?:^|[\s,])([a-zA-Z][a-zA-Z0-9-]*)=("[^"]*"|\'[^\']*\'|[^\s]*)'
+    attr_pattern = r'(?<![\w-])([a-zA-Z][a-zA-Z0-9-]*)=("[^"]*"|\'[^\']*\'|[^\s]*)'
     matches = re.findall(attr_pattern, attr_section)
 
     for attr_name, attr_value in matches:
@@ -354,9 +332,6 @@ def parse_attributes(line):
         if attr_name == 'tvg-logo':
             # RELAXED validation for logos (per requirement)
             if not is_valid_url(unescaped_value, check_image=True):
-                continue
-        elif attr_name == 'group-title':
-            if not is_valid_group_name(unescaped_value):
                 continue
 
         # Store the validated value
@@ -484,7 +459,8 @@ def parse_m3u(m3u_path, max_entries=10000):
     ungrouped = []
     groups = {}
     current_station = [''] * len(Station)
-    current_group = None
+    current_group = None    # from EXTGRP, valid until the next one
+    station_group = None    # from group-title, valid until the next EXTINF
     current_logo = ''
     entry_count = 0
 
@@ -500,6 +476,7 @@ def parse_m3u(m3u_path, max_entries=10000):
             if line.startswith("#EXTGRP:"):
                 # Handle group headers
                 current_group = clean_name(line.split(':', 1)[1].strip()[:100])
+                station_group = None
                 continue
 
             if line.startswith("#EXTIMG:"):
@@ -555,8 +532,9 @@ def parse_m3u(m3u_path, max_entries=10000):
                     clean_temp_file(temp_file_path)
                     return None, f"Maximum entries ({max_entries}) reached"
 
+                attr_section, name = split_extinf(line)
                 if ',' in line:
-                    name = clean_name(line.split(',', 1)[1].strip())[:255]
+                    name = clean_name(name)[:255]
                     name = html_entities_to_unicode_chars(name)
 
                     # FIX: ENCODING RECOVERY FOR STATION NAMES
@@ -573,9 +551,8 @@ def parse_m3u(m3u_path, max_entries=10000):
                     current_station[Station.name] = reverse_substitutions(name)
 
                 # Parse attributes
-                attrs = parse_attributes(line)
-                if "group-title" in attrs:
-                    current_group = clean_name(attrs["group-title"])[:100]
+                attrs = parse_attributes(attr_section)
+                station_group = clean_name(attrs.get("group-title"))[:100]
                 if "tvg-logo" in attrs:
                     current_station[Station.icon] = attrs["tvg-logo"][:500]
                 elif current_logo:
@@ -591,8 +568,9 @@ def parse_m3u(m3u_path, max_entries=10000):
                     entry_count += 1
 
                     # Append the completed station to appropriate group
-                    if current_group:
-                        groups.setdefault(current_group, []).append(current_station)
+                    group = station_group or current_group
+                    if group:
+                        groups.setdefault(group, []).append(current_station)
                     else:
                         ungrouped.append(current_station)
 
